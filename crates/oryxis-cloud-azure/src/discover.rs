@@ -107,8 +107,15 @@ pub(crate) async fn discover_vms(
     auth_kind: &str,
 ) -> Result<Vec<DiscoveredEc2>, CloudError> {
     if auth_kind.eq_ignore_ascii_case("entra") {
-        let token = crate::auth::get_arm_token(false, true)?;
-        return discover_via_resource_graph(cfg, &token);
+        let cfg_owned = AzureConfig {
+            subscription: cfg.subscription.clone(),
+        };
+        return tokio::task::spawn_blocking(move || {
+            let token = crate::auth::get_arm_token(false, true)?;
+            discover_via_resource_graph(&cfg_owned, &token)
+        })
+        .await
+        .map_err(|e| CloudError::Other(format!("Azure Resource Graph task failed: {e}")))?;
     }
 
     let out = run_az(

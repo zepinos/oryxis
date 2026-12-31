@@ -183,7 +183,11 @@ impl CloudProvider for AzureProvider {
         if profile.auth_kind.eq_ignore_ascii_case("entra") {
             // Pure-Rust Entra ID path: triggers browser popup login if no
             // valid/refreshable token is cached. Never invokes `az` CLI.
-            auth::get_arm_token(false, true)?;
+            // Run on a blocking thread so `reqwest::blocking::Client` never
+            // drops its internal Tokio runtime inside an async worker.
+            tokio::task::spawn_blocking(|| auth::get_arm_token(false, true))
+                .await
+                .map_err(|e| CloudError::Other(format!("Entra ID auth task failed: {e}")))??;
             return Ok(());
         }
         let cfg = AzureConfig::from_profile(profile);
