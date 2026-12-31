@@ -1,0 +1,167 @@
+//! Pure-Rust Entra ID (AAD) SSH certificate minting.
+//!
+//! Replaces `az ssh cert` by sending an OpenSSH `ssh-rsa` public key as
+//! JWK (`req_cnf`) directly to Microsoft's OAuth2 v2.0 token endpoint with
+//! `token_type=ssh-cert`.
+
+use std::fs;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+use base64::Engine;
+use serde::Deserialize;
+
+use oryxis_cloud::CloudError;
+
+use crate::auth::{
+    http_agent, load_token_cache, now_epoch_secs, perform_browser_login, save_token_cache,
+    AZURE_PUBLIC_CLIENT_ID, SSH_SCOPE,
+};
+
+const TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/organizations/oauth2/v2.0/token";
+
+/// Build the `req_cnf` JWK JSON string from an OpenSSH `ssh-rsa` public key.
+pub fn build_rsa_jwk_req_cnf(pub_text: &str, key_id: &str) -> Result<String, CloudError> {
+    let parts: Vec<&str> = pub_text.trim().split_whitespace().collect();
+    if parts.len() < 2 || parts[0] != "ssh-rsa" {
+        return Err(CloudError::InvalidConfig(
+            "Public key must be in 'ssh-rsa <base64>' format".into(),
+        ));
+    }
+    let key_bytes = STANDARD
+        .decode(parts[1])
+        .map_err(|e| CloudError::InvalidConfig(format!("invalid base64 public key: {e}")))?;
+
+    let mut fields: Vec<&[u8]> = Vec::new();
+    let mut offset = 0;
+    while offset + 4 <= key_bytes.len() {
+        let len = u32::from_be_bytes([
+            key_bytes[offset],
+            key_bytes[offset + 1],
+            key_bytes[offset + 2],
+            key_bytes[offset + 3],
+        ]) as usize;
+        offset += 4;
+        if offset + len > key_bytes.len() {
+            return Err(CloudError::InvalidConfig(
+                "Malformed ssh-rsa public key bytes".into(),
+            ));
+        }
+        fields.push(&key_bytes[offset..offset + len]);
+        offset += len;
+    }
+    if fields.len() < 3 || fields[0] != b"ssh-rsa" {
+        return Err(CloudError::InvalidConfig(
+            "Encoded public key is not valid ssh-rsa".into(),
+        ));
+    }
+
+    Ok(serde_json::json!({
+        "kty": "RSA",
+        "n": URL_SAFE.encode(fields[2]),
+        "e": URL_SAFE.encode(fields[1]),
+        "kid": key_id,
+    })
+    .to_string())
+}
+
+/// Mint a 1-hour Entra ID OpenSSH certificate directly via OAuth2 REST API.
+pub fn mint_aad_ssh_cert(pub_key_path: &str, cert_path: &str) -> Result<(), CloudError> {
+    let pub_text = fs::read_to_string(pub_key_path)
+        .map_err(|e| CloudError::Other(format!("failed to read public key: {e}")))?;
+    let key_id = format!("oryxis-az-{}", now_epoch_secs());
+    let req_cnf = build_rsa_jwk_req_cnf(&pub_text, &key_id)?;
+
+    let mut cache = load_token_cache();
+    if cache.refresh_token.is_none() {
+        cache = perform_browser_login()?;
+    }
+    let refresh_token = cache
+        .refresh_token
+        .clone()
+        .ok_or_else(|| CloudError::Auth("No OAuth2 refresh_token available".into()))?;
+
+    #[derive(Deserialize)]
+    struct SshCertResp {
+        access_token: String,
+        #[serde(default)]
+        refresh_token: Option<String>,
+    }
+
+    let agent = http_agent(15);
+    let resp = agent
+        .post(TOKEN_ENDPOINT)
+        .send_form(&[
+            ("client_id", AZURE_PUBLIC_CLIENT_ID),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &refresh_token),
+            ("scope", SSH_SCOPE),
+            ("token_type", "ssh-cert"),
+            ("req_cnf", &req_cnf),
+            ("key_id", &key_id),
+        ])
+        .map_err(|e| CloudError::Auth(format!("AAD SSH cert request failed: {e}")))?;
+
+    let cert_resp: SshCertResp = resp
+        .into_json()
+        .map_err(|e| CloudError::Auth(format!("AAD SSH cert JSON parse failed: {e}")))?;
+
+    if let Some(new_rt) = cert_resp.refresh_token {
+        cache.refresh_token = Some(new_rt);
+        save_token_cache(&cache);
+    }
+
+    fs::write(
+        cert_path,
+        format!("ssh-rsa-cert-v01@openssh.com {}", cert_resp.access_token),
+    )
+    .map_err(|e| CloudError::Other(format!("failed to write SSH cert: {e}")))?;
+    Ok(())
+}
+
+/// Extract the login principal (e.g. `user@company.com`) from an OpenSSH
+/// AAD certificate using `ssh-keygen -L -f`.
+pub fn extract_principal_from_cert(cert_path: &str) -> Result<String, CloudError> {
+    let output = std::process::Command::new("ssh-keygen")
+        .args(["-L", "-f", cert_path])
+        .output()
+        .map_err(|e| CloudError::Other(format!("failed to run ssh-keygen: {e}")))?;
+
+    if !output.status.success() {
+        return Err(CloudError::Other(
+            "failed to inspect SSH certificate with ssh-keygen".into(),
+        ));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut in_principals = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Principals:") {
+            in_principals = true;
+            continue;
+        }
+        if in_principals {
+            if trimmed.contains(':') {
+                break;
+            }
+            if !trimmed.is_empty() {
+                return Ok(trimmed.to_lowercase());
+            }
+        }
+    }
+
+    Err(CloudError::Other(
+        "could not find principal (username) in AAD SSH certificate".into(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_non_rsa_public_key() {
+        let err = build_rsa_jwk_req_cnf("ssh-ed25519 AAAA", "k1").unwrap_err();
+        assert!(matches!(err, CloudError::InvalidConfig(_)));
+    }
+}
