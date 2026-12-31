@@ -231,7 +231,7 @@ impl Oryxis {
                     CloudAuthChoice::Kubeconfig => t("cloud_auth_kubeconfig").to_string(),
                     CloudAuthChoice::GcloudCli => t("cloud_auth_gcloud").to_string(),
                     CloudAuthChoice::AzCli => t("cloud_auth_az").to_string(),
-                    CloudAuthChoice::EntraId => "Entra ID".to_string(),
+                    CloudAuthChoice::EntraId => t("cloud_auth_entra").to_string(),
                     CloudAuthChoice::AliyunCli => t("cloud_auth_aliyun_cli").to_string(),
                     CloudAuthChoice::TccliCli => t("cloud_auth_tccli").to_string(),
                 },
@@ -560,7 +560,7 @@ impl Oryxis {
                 // Azure supports either pure-Rust Entra ID browser login or the
                 // ambient `az login` session; optional subscription scope below.
                 text(if self.vaults.cur().cloud_form.auth_kind == CloudAuthChoice::EntraId {
-                    "Pure-Rust Entra ID OAuth2 browser login (no az CLI required)."
+                    t("cloud_azure_entra_hint")
                 } else {
                     t("cloud_azure_login_hint")
                 })

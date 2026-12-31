@@ -169,20 +169,21 @@ struct GraphVmssRow {
 }
 
 fn fetch_enabled_subscriptions(
-    agent: &ureq::Agent,
+    client: &reqwest::blocking::Client,
     token: &str,
     filter_sub: Option<&str>,
 ) -> Result<Vec<String>, CloudError> {
     if let Some(s) = filter_sub.filter(|s| !s.trim().is_empty()) {
         return Ok(vec![s.trim().to_string()]);
     }
-    let resp = agent
+    let resp = client
         .get("https://management.azure.com/subscriptions?api-version=2020-01-01")
-        .set("Authorization", &format!("Bearer {token}"))
-        .call()
+        .bearer_auth(token)
+        .send()
+        .and_then(|r| r.error_for_status())
         .map_err(|e| CloudError::Network(format!("ARM subscriptions request failed: {e}")))?;
     let data: RestSubResponse = resp
-        .into_json()
+        .json()
         .map_err(|e| CloudError::Other(format!("ARM subscriptions JSON parse failed: {e}")))?;
     Ok(data
         .value
@@ -193,7 +194,7 @@ fn fetch_enabled_subscriptions(
 }
 
 fn query_graph<T: for<'de> Deserialize<'de>>(
-    agent: &ureq::Agent,
+    client: &reqwest::blocking::Client,
     token: &str,
     subscriptions: &[String],
     query: &str,
@@ -202,12 +203,14 @@ fn query_graph<T: for<'de> Deserialize<'de>>(
         "subscriptions": subscriptions,
         "query": query,
     });
-    agent
+    client
         .post("https://management.azure.com/providers/Microsoft.ResourceGraph/resources?api-version=2022-10-01")
-        .set("Authorization", &format!("Bearer {token}"))
-        .send_json(body)
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .and_then(|r| r.error_for_status())
         .ok()
-        .and_then(|r| r.into_json::<GraphResp<T>>().ok())
+        .and_then(|r| r.json::<GraphResp<T>>().ok())
         .map(|g| g.data)
         .unwrap_or_default()
 }
@@ -217,8 +220,8 @@ fn discover_via_resource_graph(
     cfg: &AzureConfig,
     token: &str,
 ) -> Result<Vec<DiscoveredEc2>, CloudError> {
-    let agent = crate::auth::http_agent(15);
-    let subs = fetch_enabled_subscriptions(&agent, token, cfg.subscription.as_deref())?;
+    let client = crate::auth::http_client(15);
+    let subs = fetch_enabled_subscriptions(&client, token, cfg.subscription.as_deref())?;
     if subs.is_empty() {
         return Ok(Vec::new());
     }
@@ -227,9 +230,9 @@ fn discover_via_resource_graph(
     let nic_query = "Resources | where type =~ 'microsoft.network/networkinterfaces' | where isnotnull(properties.virtualMachine.id) | project vmId=tostring(properties.virtualMachine.id), privateIp=tostring(properties.ipConfigurations[0].properties.privateIPAddress)";
     let vmss_query = "Resources | where type =~ 'microsoft.compute/virtualmachinescalesets' | project name, resourceGroup, subscriptionId, location";
 
-    let vms: Vec<GraphVmRow> = query_graph(&agent, token, &subs, vm_query);
-    let nics: Vec<GraphNicRow> = query_graph(&agent, token, &subs, nic_query);
-    let vmss_rows: Vec<GraphVmssRow> = query_graph(&agent, token, &subs, vmss_query);
+    let vms: Vec<GraphVmRow> = query_graph(&client, token, &subs, vm_query);
+    let nics: Vec<GraphNicRow> = query_graph(&client, token, &subs, nic_query);
+    let vmss_rows: Vec<GraphVmssRow> = query_graph(&client, token, &subs, vmss_query);
 
     let mut ip_by_vm_id = std::collections::HashMap::new();
     for nic in nics {
@@ -262,18 +265,88 @@ fn discover_via_resource_graph(
         })
         .collect();
 
+    #[derive(Deserialize)]
+    struct RestVmssNicResp {
+        #[serde(default)]
+        value: Vec<RestVmssNicItem>,
+    }
+    #[derive(Deserialize)]
+    struct RestVmssNicItem {
+        #[serde(default)]
+        properties: Option<RestVmssNicProps>,
+    }
+    #[derive(Deserialize)]
+    struct RestVmssNicProps {
+        #[serde(rename = "ipConfigurations", default)]
+        ip_configurations: Vec<RestVmssIpCfg>,
+    }
+    #[derive(Deserialize)]
+    struct RestVmssIpCfg {
+        #[serde(default)]
+        properties: Option<RestVmssIpProps>,
+    }
+    #[derive(Deserialize)]
+    struct RestVmssIpProps {
+        #[serde(rename = "privateIPAddress")]
+        private_ip_address: Option<String>,
+    }
+
     for vmss in vmss_rows {
-        hosts.push(DiscoveredEc2 {
-            instance_id: format!("vmss:{}:{}", vmss.subscription_id, vmss.name),
-            region: vmss.location,
-            name: Some(format!("{} [vmss] ({})", vmss.name, vmss.resource_group)),
-            public_dns: None,
-            private_dns: None,
-            public_ip: None,
-            private_ip: None,
-            state: "running".to_string(),
-            default_username: None,
-        });
+        let nic_url = format!(
+            "https://management.azure.com/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Compute/virtualMachineScaleSets/{}/networkInterfaces?api-version=2023-09-01",
+            vmss.subscription_id, vmss.resource_group, vmss.name
+        );
+        let mut idx = 0usize;
+        if let Ok(resp) = client
+            .get(&nic_url)
+            .bearer_auth(token)
+            .send()
+            .and_then(|r| r.error_for_status())
+            && let Ok(nic_data) = resp.json::<RestVmssNicResp>()
+        {
+            for nic_item in nic_data.value {
+                if let Some(props) = nic_item.properties {
+                    for ip_cfg in props.ip_configurations {
+                        if let Some(ip_props) = ip_cfg.properties
+                            && let Some(ip) = ip_props.private_ip_address
+                            && !ip.trim().is_empty()
+                        {
+                            idx += 1;
+                            hosts.push(DiscoveredEc2 {
+                                instance_id: format!(
+                                    "vmss:{}:{}:{}",
+                                    vmss.subscription_id, vmss.name, idx
+                                ),
+                                region: vmss.location.clone(),
+                                name: Some(format!(
+                                    "{}-{} [vmss] ({})",
+                                    vmss.name, idx, vmss.resource_group
+                                )),
+                                public_dns: None,
+                                private_dns: None,
+                                public_ip: None,
+                                private_ip: Some(ip),
+                                state: "running".to_string(),
+                                default_username: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if idx == 0 {
+            hosts.push(DiscoveredEc2 {
+                instance_id: format!("vmss:{}:{}", vmss.subscription_id, vmss.name),
+                region: vmss.location,
+                name: Some(format!("{} [vmss] ({})", vmss.name, vmss.resource_group)),
+                public_dns: None,
+                private_dns: None,
+                public_ip: None,
+                private_ip: None,
+                state: "running".to_string(),
+                default_username: None,
+            });
+        }
     }
 
     Ok(hosts)

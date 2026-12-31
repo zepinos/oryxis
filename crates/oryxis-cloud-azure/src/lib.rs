@@ -200,7 +200,13 @@ impl CloudProvider for AzureProvider {
         // that for VMs so a VM-only failure (no permission) does not hide
         // the AKS clusters the user CAN see.
         let vm_result = discover::discover_vms(&cfg, &profile.auth_kind).await;
-        let aks_clusters = aks::discover_clusters(&cfg).await.unwrap_or_default();
+        // Skip `az aks list` CLI on the native Entra ID path so discovery
+        // completes in sub-second time with zero external CLI calls.
+        let aks_clusters = if profile.auth_kind.eq_ignore_ascii_case("entra") {
+            Vec::new()
+        } else {
+            aks::discover_clusters(&cfg).await.unwrap_or_default()
+        };
         let ec2 = match vm_result {
             Ok(v) => v,
             // VM listing failed. If AKS also produced nothing, the failure

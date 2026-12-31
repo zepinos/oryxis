@@ -13,7 +13,7 @@ use serde::Deserialize;
 use oryxis_cloud::CloudError;
 
 use crate::auth::{
-    http_agent, load_token_cache, now_epoch_secs, perform_browser_login, save_token_cache,
+    http_client, load_token_cache, now_epoch_secs, perform_browser_login, save_token_cache,
     AZURE_PUBLIC_CLIENT_ID, SSH_SCOPE,
 };
 
@@ -21,7 +21,7 @@ const TOKEN_ENDPOINT: &str = "https://login.microsoftonline.com/organizations/oa
 
 /// Build the `req_cnf` JWK JSON string from an OpenSSH `ssh-rsa` public key.
 pub fn build_rsa_jwk_req_cnf(pub_text: &str, key_id: &str) -> Result<String, CloudError> {
-    let parts: Vec<&str> = pub_text.trim().split_whitespace().collect();
+    let parts: Vec<&str> = pub_text.split_whitespace().collect();
     if parts.len() < 2 || parts[0] != "ssh-rsa" {
         return Err(CloudError::InvalidConfig(
             "Public key must be in 'ssh-rsa <base64>' format".into(),
@@ -87,10 +87,10 @@ pub fn mint_aad_ssh_cert(pub_key_path: &str, cert_path: &str) -> Result<(), Clou
         refresh_token: Option<String>,
     }
 
-    let agent = http_agent(15);
-    let resp = agent
+    let client = http_client(15);
+    let resp = client
         .post(TOKEN_ENDPOINT)
-        .send_form(&[
+        .form(&[
             ("client_id", AZURE_PUBLIC_CLIENT_ID),
             ("grant_type", "refresh_token"),
             ("refresh_token", &refresh_token),
@@ -99,10 +99,12 @@ pub fn mint_aad_ssh_cert(pub_key_path: &str, cert_path: &str) -> Result<(), Clou
             ("req_cnf", &req_cnf),
             ("key_id", &key_id),
         ])
+        .send()
+        .and_then(|r| r.error_for_status())
         .map_err(|e| CloudError::Auth(format!("AAD SSH cert request failed: {e}")))?;
 
     let cert_resp: SshCertResp = resp
-        .into_json()
+        .json()
         .map_err(|e| CloudError::Auth(format!("AAD SSH cert JSON parse failed: {e}")))?;
 
     if let Some(new_rt) = cert_resp.refresh_token {
@@ -155,6 +157,73 @@ pub fn extract_principal_from_cert(cert_path: &str) -> Result<String, CloudError
     ))
 }
 
+/// Reuse a shared ephemeral RSA keypair and 1-hour AAD SSH certificate
+/// under `~/.az-ssh-sessions/_shared/` across all connections (matching
+/// `az-ssh`'s 50-minute reuse window).
+///
+/// Returns `(private_key_path, cert_path, principal_username)`.
+pub fn ensure_shared_ssh_cert(force_refresh: bool) -> Result<(String, String, String), CloudError> {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct SharedCertMeta {
+        username: String,
+        created_at_epoch: u64,
+    }
+
+    let shared_dir = dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join(".az-ssh-sessions")
+        .join("_shared");
+    fs::create_dir_all(&shared_dir)
+        .map_err(|e| CloudError::Other(format!("failed to create shared cert dir: {e}")))?;
+
+    let priv_key = shared_dir.join("id_rsa");
+    let pub_key = shared_dir.join("id_rsa.pub");
+    let cert_file = shared_dir.join("id_rsa.pub-aadcert.pub");
+    let meta_file = shared_dir.join("cert_meta.json");
+
+    let priv_str = priv_key.to_string_lossy().to_string();
+    let pub_str = pub_key.to_string_lossy().to_string();
+    let cert_str = cert_file.to_string_lossy().to_string();
+
+    if !force_refresh
+        && priv_key.exists()
+        && cert_file.exists()
+        && meta_file.exists()
+        && let Ok(content) = fs::read_to_string(&meta_file)
+        && let Ok(meta) = serde_json::from_str::<SharedCertMeta>(&content)
+        && now_epoch_secs().saturating_sub(meta.created_at_epoch) <= 3000
+    {
+        return Ok((priv_str, cert_str, meta.username));
+    }
+
+    if !priv_key.exists() || !pub_key.exists() {
+        let status = std::process::Command::new("ssh-keygen")
+            .args(["-f", &priv_str, "-t", "rsa", "-q", "-N", ""])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map_err(|e| CloudError::Other(format!("failed to run ssh-keygen: {e}")))?;
+        if !status.success() {
+            return Err(CloudError::Other(
+                "ssh-keygen failed to generate shared RSA keypair".into(),
+            ));
+        }
+    }
+
+    mint_aad_ssh_cert(&pub_str, &cert_str)?;
+    let username = extract_principal_from_cert(&cert_str)?;
+
+    let meta = SharedCertMeta {
+        username: username.clone(),
+        created_at_epoch: now_epoch_secs(),
+    };
+    if let Ok(json) = serde_json::to_string_pretty(&meta) {
+        let _ = fs::write(&meta_file, json);
+    }
+
+    Ok((priv_str, cert_str, username))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +231,12 @@ mod tests {
     #[test]
     fn rejects_non_rsa_public_key() {
         let err = build_rsa_jwk_req_cnf("ssh-ed25519 AAAA", "k1").unwrap_err();
+        assert!(matches!(err, CloudError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn rejects_malformed_base64_rsa_key() {
+        let err = build_rsa_jwk_req_cnf("ssh-rsa !!!invalid!!!", "k2").unwrap_err();
         assert!(matches!(err, CloudError::InvalidConfig(_)));
     }
 }

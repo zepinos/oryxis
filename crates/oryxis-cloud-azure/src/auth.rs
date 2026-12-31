@@ -81,10 +81,12 @@ pub fn is_token_valid(tok: &CachedToken) -> bool {
     !tok.access_token.is_empty() && tok.expires_at_epoch > now_epoch_secs() + 300
 }
 
-pub(crate) fn http_agent(timeout_secs: u64) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+pub(crate) fn http_client(timeout_secs: u64) -> reqwest::blocking::Client {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()
+        .unwrap_or_else(|_| reqwest::blocking::Client::new())
 }
 
 /// Exchange an OAuth2 refresh token for a fresh access token.
@@ -92,19 +94,21 @@ pub fn refresh_token_via_oauth2(
     refresh_token: &str,
     scope: &str,
 ) -> Result<(CachedToken, Option<String>), CloudError> {
-    let agent = http_agent(15);
-    let resp = agent
+    let client = http_client(15);
+    let resp = client
         .post(TOKEN_ENDPOINT)
-        .send_form(&[
+        .form(&[
             ("client_id", AZURE_PUBLIC_CLIENT_ID),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
             ("scope", scope),
         ])
+        .send()
+        .and_then(|r| r.error_for_status())
         .map_err(|e| CloudError::Auth(format!("OAuth2 token refresh failed: {e}")))?;
 
     let parsed: OAuthTokenResp = resp
-        .into_json()
+        .json()
         .map_err(|e| CloudError::Auth(format!("OAuth2 token JSON parse failed: {e}")))?;
 
     let expires_at_epoch = now_epoch_secs() + parsed.expires_in.unwrap_or(3600);
@@ -222,10 +226,10 @@ pub fn perform_browser_login() -> Result<TokenCache, CloudError> {
 
     let code = code.ok_or_else(|| CloudError::Auth("OAuth callback did not contain code".into()))?;
 
-    let agent = http_agent(15);
-    let resp = agent
+    let client = http_client(15);
+    let resp = client
         .post(TOKEN_ENDPOINT)
-        .send_form(&[
+        .form(&[
             ("client_id", AZURE_PUBLIC_CLIENT_ID),
             ("grant_type", "authorization_code"),
             ("code", &code),
@@ -233,10 +237,12 @@ pub fn perform_browser_login() -> Result<TokenCache, CloudError> {
             ("code_verifier", &verifier),
             ("scope", ARM_SCOPE),
         ])
+        .send()
+        .and_then(|r| r.error_for_status())
         .map_err(|e| CloudError::Auth(format!("OAuth2 token exchange failed: {e}")))?;
 
     let tok: OAuthTokenResp = resp
-        .into_json()
+        .json()
         .map_err(|e| CloudError::Auth(format!("OAuth2 exchange JSON parse failed: {e}")))?;
 
     let mut cache = load_token_cache();
