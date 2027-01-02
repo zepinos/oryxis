@@ -681,6 +681,10 @@ pub fn resolve_dial_plan(
         .with_auth_timeout(pool::AUTH_TIMEOUT)
         .with_keepalive(Some(pool::KEEPALIVE_INTERVAL));
 
+    let mut final_key = final_key;
+    let mut final_cert = final_cert;
+    prepare_azure_entra_for_mcp(vault, &mut auth_conn, &mut final_key, &mut final_cert);
+
     Ok(DialPlan {
         conn_id: conn.id,
         label: conn.label.clone(),
@@ -694,6 +698,114 @@ pub fn resolve_dial_plan(
         engine,
         endpoints,
     })
+}
+
+/// Prepare native Azure Entra ID SSH certificate and Bastion WebSocket tunnel
+/// for MCP-managed connections (`ssh_execute`, `sftp_upload`, `sftp_download`).
+///
+/// Runs blocking HTTP/TLS calls on a dedicated OS thread so `reqwest::blocking`
+/// never drops its internal Tokio runtime inside `oryxis-mcp`'s async worker.
+fn prepare_azure_entra_for_mcp(
+    vault: &VaultStore,
+    auth_conn: &mut Connection,
+    final_key: &mut Option<String>,
+    final_cert: &mut Option<String>,
+) {
+    use oryxis_core::models::cloud::TransportKind;
+    use oryxis_core::models::connection::AuthMethod;
+
+    let is_azure_entra_profile = auth_conn
+        .cloud_ref
+        .as_ref()
+        .and_then(|cref| {
+            vault
+                .list_cloud_profiles()
+                .ok()?
+                .into_iter()
+                .find(|p| p.id == cref.profile_id)
+        })
+        .is_some_and(|p| {
+            p.provider.eq_ignore_ascii_case("azure") && p.auth_kind.eq_ignore_ascii_case("entra")
+        });
+
+    let transport_pref = auth_conn.cloud_ref.as_ref().map(|c| c.transport_pref);
+    let wants_entra_cert = auth_conn.auth_method == AuthMethod::EntraId
+        || (is_azure_entra_profile
+            && matches!(
+                auth_conn.auth_method,
+                AuthMethod::Auto | AuthMethod::Certificate
+            ));
+    let wants_bastion = transport_pref == Some(TransportKind::AzureBastion);
+
+    if !wants_entra_cert && !wants_bastion {
+        return;
+    }
+
+    let seed_json = vault.get_azure_entra_tokens().ok().flatten();
+    let target_host = auth_conn.hostname.clone();
+    let target_port = auth_conn.port;
+    let preferred_bastion = auth_conn
+        .cloud_ref
+        .as_ref()
+        .and_then(|c| c.bastion_host.clone());
+
+    let result = std::thread::spawn(move || {
+        if let Some(json) = seed_json.as_deref() {
+            oryxis_cloud_azure::auth::seed_token_cache_json(json);
+        }
+
+        let mut cert_creds = None;
+        if wants_entra_cert {
+            match oryxis_cloud_azure::cert::ensure_shared_ssh_cert(false) {
+                Ok(creds) => cert_creds = Some(creds),
+                Err(e) => tracing::warn!(
+                    target: "oryxis_mcp::azure",
+                    error = %e,
+                    "Azure AAD SSH certificate preparation failed in MCP"
+                ),
+            }
+        }
+
+        let mut tunnel_port = None;
+        if wants_bastion && !target_host.trim().is_empty() && target_host != "127.0.0.1" {
+            match oryxis_cloud_azure::bastion::resolve_and_spawn_bastion_tunnel(
+                &target_host,
+                target_port,
+                preferred_bastion.as_deref(),
+            ) {
+                Ok(port) => tunnel_port = Some(port),
+                Err(e) => tracing::warn!(
+                    target: "oryxis_mcp::azure",
+                    error = %e,
+                    "Azure Bastion tunnel startup failed in MCP"
+                ),
+            }
+        }
+
+        let updated_json = oryxis_cloud_azure::auth::export_token_cache_json();
+        (cert_creds, tunnel_port, updated_json)
+    })
+    .join();
+
+    if let Ok((cert_creds, tunnel_port, updated_json)) = result {
+        if let Some((pem, cert_text, principal)) = cert_creds {
+            if auth_conn.username.as_deref().unwrap_or("").trim().is_empty()
+                || auth_conn.username.as_deref() == Some("root")
+            {
+                auth_conn.username = Some(principal);
+            }
+            auth_conn.auth_method = AuthMethod::EntraId;
+            *final_key = Some(pem);
+            *final_cert = Some(cert_text);
+        }
+        if let Some(local_port) = tunnel_port {
+            auth_conn.hostname = "127.0.0.1".to_string();
+            auth_conn.port = local_port;
+        }
+        if let Some(json) = updated_json {
+            let _ = vault.set_azure_entra_tokens(&json);
+        }
+    }
 }
 
 /// Default and ceiling for `timeout_secs`. The ceiling is what keeps a

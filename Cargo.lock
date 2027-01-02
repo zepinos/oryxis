@@ -6459,6 +6459,7 @@ name = "oryxis-mcp"
 version = "0.1.21"
 dependencies = [
  "chrono",
+ "oryxis-cloud-azure",
  "oryxis-core",
  "oryxis-ssh",
  "oryxis-vault",
