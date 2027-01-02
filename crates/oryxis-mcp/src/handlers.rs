@@ -651,12 +651,39 @@ pub fn resolve_dial_plan(
             .and_then(|first| resolver.as_ref()?.proxies.get(first)),
         credentials,
     );
+    let orig_host = conn.hostname.clone();
+    let orig_port = conn.port;
+    let mut final_key = final_key;
+    let mut final_cert = final_cert;
+    prepare_azure_entra_for_mcp(vault, &mut auth_conn, &mut final_key, &mut final_cert);
+
+    let tunnel_remap = if auth_conn.hostname == "127.0.0.1"
+        && (auth_conn.hostname != orig_host || auth_conn.port != orig_port)
+    {
+        Some((auth_conn.port, orig_host, orig_port))
+    } else {
+        None
+    };
+
+    let base_check = make_host_key_check(vault, refusals);
+    let host_key_check = if let Some((local_port, target_host, target_port)) = tunnel_remap {
+        std::sync::Arc::new(move |host: &str, port: u16, key_type: &str, fingerprint: &str| {
+            if host == "127.0.0.1" && port == local_port {
+                base_check(&target_host, target_port, key_type, fingerprint)
+            } else {
+                base_check(host, port, key_type, fingerprint)
+            }
+        }) as _
+    } else {
+        base_check
+    };
+
     let engine = SshEngine::new()
         // Verify the server key against the vault's pins and reject
         // unknown/changed ones: there is no terminal here to surface a
         // fingerprint prompt, so a host reached over MCP must already
         // have been trusted interactively in the app.
-        .with_host_key_check(make_host_key_check(vault, refusals))
+        .with_host_key_check(host_key_check)
         .with_strict_host_key(true)
         .with_proxy_command_ask(oryxis_ssh::trusted_only_proxy_command_ask(
             trusted_proxy_commands,
@@ -680,10 +707,6 @@ pub fn resolve_dial_plan(
         .with_connect_timeout(pool::CONNECT_TIMEOUT)
         .with_auth_timeout(pool::AUTH_TIMEOUT)
         .with_keepalive(Some(pool::KEEPALIVE_INTERVAL));
-
-    let mut final_key = final_key;
-    let mut final_cert = final_cert;
-    prepare_azure_entra_for_mcp(vault, &mut auth_conn, &mut final_key, &mut final_cert);
 
     Ok(DialPlan {
         conn_id: conn.id,
